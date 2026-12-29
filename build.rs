@@ -83,6 +83,7 @@ fn header_watch_paths() -> &'static [&'static str] {
 fn build_dir() -> Result<PathBuf> {
     let build_dir = match std::env::var("FLASH_ATTN_BUILD_DIR") {
         Ok(path) => PathBuf::from(path),
+        Err(_) if cfg!(windows) => PathBuf::from(std::env::var("OUT_DIR")?),
         Err(_) => {
             let profile = std::env::var("PROFILE").unwrap_or_else(|_| "release".to_string());
             PathBuf::from("target")
@@ -93,9 +94,8 @@ fn build_dir() -> Result<PathBuf> {
     };
 
     fs::create_dir_all(&build_dir).context("create flashattn build dir")?;
-    build_dir
-        .canonicalize()
-        .context("canonicalize flashattn build dir")
+    // Avoid passing a verbatim Windows path from canonicalize() to nvcc.
+    std::path::absolute(build_dir).context("resolve flashattn build dir")
 }
 
 fn detect_build_compute_cap() -> usize {
@@ -140,7 +140,12 @@ fn main() -> Result<()> {
         !disable_flash_v3,
     )?;
     let build_dir = build_dir()?;
-    let out_file = build_dir.join("libflashattention.a");
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let out_file = build_dir.join(if msvc {
+        "flashattention.lib"
+    } else {
+        "libflashattention.a"
+    });
 
     let mut builder = KernelBuilder::new()
         .out_dir(build_dir.join("objects"))
@@ -154,8 +159,6 @@ fn main() -> Result<()> {
             "-DNDEBUG",
             "-O3",
             "-std=c++17",
-            "-Xcompiler",
-            "-fPIC",
             "-U__CUDA_NO_HALF_OPERATORS__",
             "-U__CUDA_NO_HALF_CONVERSIONS__",
             "-U__CUDA_NO_HALF2_OPERATORS__",
@@ -172,11 +175,15 @@ fn main() -> Result<()> {
             "-lineinfo",
             "-DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED",
             "-DCUTLASS_ENABLE_GDC_FOR_SM90",
-            "-Xcompiler=-Wconversion",
-            "-Xcompiler=-fno-strict-aliasing",
             "-Xfatbin",
             "-compress-all",
         ]);
+
+    builder = if msvc {
+        builder.arg("-Xcompiler=/bigobj")
+    } else {
+        builder.args(["-Xcompiler=-Wconversion", "-Xcompiler=-fno-strict-aliasing"])
+    };
 
     if flash_context_enabled {
         builder = builder.args([
@@ -199,9 +206,11 @@ fn main() -> Result<()> {
     builder.build_lib(&out_file)?;
 
     println!("cargo:rustc-link-search={}", build_dir.display());
-    println!("cargo:rustc-link-lib=flashattention");
+    println!("cargo:rustc-link-lib=static=flashattention");
     println!("cargo:rustc-link-lib=dylib=cudart");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    if !msvc {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 
     Ok(())
 }
